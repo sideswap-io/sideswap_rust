@@ -22,7 +22,7 @@ pub type FromMsg = proto::from::Msg;
 
 pub const GIT_COMMIT_HASH: &str = env!("VERGEN_GIT_SHA");
 
-static INIT_LOGGER_FLAG: Once = Once::new();
+static INIT_FLAG: Once = Once::new();
 
 pub struct Client {
     msg_sender: mpsc::Sender<worker::Message>,
@@ -88,11 +88,11 @@ pub fn sideswap_client_start_impl(
     start_params: worker::StartParams,
     dart_port: i64,
 ) -> IntPtr {
-    ureq::rustls::crypto::aws_lc_rs::default_provider()
-        .install_default()
-        .expect("must not fail");
+    INIT_FLAG.call_once(|| {
+        ureq::rustls::crypto::aws_lc_rs::default_provider()
+            .install_default()
+            .expect("must not fail");
 
-    INIT_LOGGER_FLAG.call_once(|| {
         sideswap_common::log_init::init_log(&start_params.work_dir);
     });
 
