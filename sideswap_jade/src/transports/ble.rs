@@ -3,7 +3,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::JadeId;
+use crate::{CancelToken, CancelledError, JadeId};
 
 use super::{Connection, Port, Transport, TransportType};
 
@@ -21,7 +21,7 @@ pub struct BleConnection {
 
 enum Msg {
     Ports(mpsc::Sender<Result<Vec<Port>, anyhow::Error>>),
-    Open(JadeId, mpsc::Sender<Result<(), anyhow::Error>>),
+    Open(JadeId, CancelToken, mpsc::Sender<Result<(), anyhow::Error>>),
     Write(JadeId, Vec<u8>, mpsc::Sender<Result<(), anyhow::Error>>),
     Read(JadeId, mpsc::Sender<Result<Vec<u8>, anyhow::Error>>),
     Close(JadeId),
@@ -55,10 +55,14 @@ impl Transport for BleTransport {
         jade_id.starts_with("ble:")
     }
 
-    fn open(&self, jade_id: &JadeId) -> Result<Box<dyn Connection>, anyhow::Error> {
+    fn open(
+        &self,
+        jade_id: &JadeId,
+        cancel: &CancelToken,
+    ) -> Result<Box<dyn Connection>, anyhow::Error> {
         let (res_sender, res_receiver) = mpsc::channel();
         self.msg_sender
-            .send(Msg::Open(jade_id.clone(), res_sender))?;
+            .send(Msg::Open(jade_id.clone(), cancel.clone(), res_sender))?;
         res_receiver.recv()??;
 
         Ok(Box::new(BleConnection {
@@ -149,10 +153,14 @@ fn start_scan_and_get_available_devices(data: &mut Data) -> Result<Vec<Port>, Bl
     Ok(ports)
 }
 
-fn open(data: &mut Data, jade_id: &JadeId) -> Result<(), BleApiError> {
+fn open(data: &mut Data, jade_id: &JadeId, cancel: &CancelToken) -> Result<(), anyhow::Error> {
     // Make sure device is known
     let started = Instant::now();
     while Instant::now().duration_since(started) < Duration::from_secs(30) {
+        if cancel.is_cancelled() {
+            stop_scan(data);
+            return Err(CancelledError.into());
+        }
         let ports = get_available_devices(data)?;
         if ports.iter().any(|port| port.jade_id == *jade_id) {
             break;
@@ -164,6 +172,10 @@ fn open(data: &mut Data, jade_id: &JadeId) -> Result<(), BleApiError> {
 
     // It's recommended to stop BLE scan before initiating a new connection
     stop_scan(data);
+
+    if cancel.is_cancelled() {
+        return Err(CancelledError.into());
+    }
 
     let device_name = get_device_name(data, jade_id);
 
@@ -203,8 +215,8 @@ fn process_msg(data: &mut Data, msg: Msg) {
             let res = start_scan_and_get_available_devices(data).map_err(Into::into);
             res_sender.send(res).expect("must be open");
         }
-        Msg::Open(jade_id, res_sender) => {
-            let res = open(data, &jade_id).map_err(Into::into);
+        Msg::Open(jade_id, cancel, res_sender) => {
+            let res = open(data, &jade_id, &cancel);
             res_sender.send(res).expect("must be open");
         }
         Msg::Write(jade_id, buf, res_sender) => {

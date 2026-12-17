@@ -27,6 +27,7 @@ static INIT_FLAG: Once = Once::new();
 pub struct Client {
     msg_sender: mpsc::Sender<worker::Message>,
     env: Env,
+    jade_cancel: sideswap_jade::CancelToken,
 }
 
 pub struct RecvMessage(Vec<u8>);
@@ -124,9 +125,12 @@ pub fn sideswap_client_start_impl(
         *prev_sender = Some(msg_sender.clone());
     }
 
+    let jade_cancel = sideswap_jade::CancelToken::new();
+
     let client = Box::new(Client {
         env,
         msg_sender: msg_sender.clone(),
+        jade_cancel: jade_cancel.clone(),
     });
 
     let port = allo_isolate::Isolate::new(dart_port);
@@ -139,7 +143,14 @@ pub fn sideswap_client_start_impl(
     std::thread::Builder::new()
         .name("worker_rust".to_owned())
         .spawn(move || {
-            worker::start_processing(env, msg_sender, msg_receiver, from_callback, start_params);
+            worker::start_processing(
+                env,
+                msg_sender,
+                msg_receiver,
+                from_callback,
+                start_params,
+                jade_cancel,
+            );
         })
         .expect("must not fail");
 
@@ -156,10 +167,25 @@ pub extern "C" fn sideswap_send_request(client: IntPtr, data: *const u8, len: u6
     let slice = unsafe { std::slice::from_raw_parts(data, len as usize) };
     let to = proto::To::decode(slice).expect("message decode failed");
     let msg = to.msg.expect("empty message");
-    client
-        .msg_sender
-        .send(worker::Message::Ui(msg))
-        .expect("sending to message failed");
+    match msg {
+        proto::to::Msg::JadeCancel(_) => {
+            log::debug!("from ui: jade_cancel");
+            client.jade_cancel.cancel();
+        }
+        proto::to::Msg::JadeUnlock(_) | proto::to::Msg::JadeVerifyAddress(_) => {
+            let seq = client.jade_cancel.next_request();
+            client
+                .msg_sender
+                .send(worker::Message::UiWithCancelSeq(msg, seq))
+                .expect("sending to message failed");
+        }
+        _ => {
+            client
+                .msg_sender
+                .send(worker::Message::Ui(msg))
+                .expect("sending to message failed");
+        }
+    }
 }
 
 #[unsafe(no_mangle)]

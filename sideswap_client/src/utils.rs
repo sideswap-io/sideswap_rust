@@ -42,6 +42,9 @@ pub fn unlock_hw(env: Env, jade: &jade_mng::ManagedJade) -> Result<(), anyhow::E
             log::debug!("jade already unlocked");
         }
         sideswap_jade::models::State::Locked => {
+            if jade.is_cancelled() {
+                return Err(sideswap_jade::CancelledError.into());
+            }
             let network = get_jade_network(env);
             let _status = jade.start_status(JadeStatus::AuthUser);
             let resp = jade.auth_user(network)?;

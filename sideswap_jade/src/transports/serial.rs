@@ -1,4 +1,4 @@
-use crate::JadeId;
+use crate::{CancelToken, CancelledError, JadeId};
 
 use super::{Connection, Port, Transport, TransportType};
 
@@ -66,7 +66,14 @@ impl Transport for SerialTransport {
         jade_id.chars().filter(|char| *char == '-').count() == 2
     }
 
-    fn open(&self, jade_id: &JadeId) -> Result<Box<dyn Connection>, anyhow::Error> {
+    fn open(
+        &self,
+        jade_id: &JadeId,
+        cancel: &CancelToken,
+    ) -> Result<Box<dyn Connection>, anyhow::Error> {
+        if cancel.is_cancelled() {
+            return Err(CancelledError.into());
+        }
         debug!("open Jade port {}", jade_id);
         let ports = self.ports()?;
         let port = ports

@@ -296,6 +296,7 @@ pub struct Data {
 
 pub enum Message {
     Ui(ffi::ToMsg),
+    UiWithCancelSeq(ffi::ToMsg, u64),
     Ws(ws::WrappedResponse),
     WalletEvent(Account, wallet::Event),
     WalletNotif(Account, WalletNotif),
@@ -1220,6 +1221,7 @@ impl Data {
                 let result = proto::GenericResponse {
                     success: res.is_ok(),
                     error_msg: res.err().map(|err| err.to_string()),
+                    cancelled: None,
                 };
                 data.ui.send(proto::from::Msg::PegEdit(result));
             },
@@ -3106,7 +3108,7 @@ impl Data {
         }
     }
 
-    fn process_ui(&mut self, msg: ffi::ToMsg) {
+    fn process_ui(&mut self, msg: ffi::ToMsg, cancel_seq: Option<u64>) {
         self.detect_sleep();
 
         debug!(
@@ -3147,8 +3149,11 @@ impl Data {
             proto::to::Msg::PortfolioPrices(_) => self.process_portfolio_prices(),
             proto::to::Msg::ConversionRates(_) => self.process_conversion_rates(),
             proto::to::Msg::JadeRescan(_) => self.process_jade_rescan_request(),
-            proto::to::Msg::JadeUnlock(_) => self.process_jade_unlock(),
-            proto::to::Msg::JadeVerifyAddress(msg) => self.process_jade_verify_address(msg),
+            proto::to::Msg::JadeUnlock(_) => self.process_jade_unlock(cancel_seq),
+            proto::to::Msg::JadeVerifyAddress(msg) => {
+                self.process_jade_verify_address(msg, cancel_seq)
+            }
+            proto::to::Msg::JadeCancel(_) => {}
             proto::to::Msg::GaidStatus(msg) => self.process_gaid_status_req(msg),
             proto::to::Msg::MarketSubscribe(msg) => market_worker::market_subscribe(self, msg),
             proto::to::Msg::MarketUnsubscribe(msg) => market_worker::market_unsubscribe(self, msg),
@@ -3726,12 +3731,10 @@ impl Data {
         }
     }
 
-    fn process_jade_unlock(&mut self) {
+    fn process_jade_unlock(&mut self, cancel_seq: Option<u64>) {
+        let _cancel_guard = self.jade_mng.start_cancel_scope(cancel_seq);
         let res = self.try_jade_unlock();
-        let result = proto::GenericResponse {
-            success: res.is_ok(),
-            error_msg: res.err().map(|err| err.to_string()),
-        };
+        let result = jade_generic_response(res);
         self.ui.send(proto::from::Msg::JadeUnlock(result));
     }
 
@@ -3803,12 +3806,10 @@ impl Data {
         }
     }
 
-    fn process_jade_verify_address(&mut self, msg: proto::Address) {
+    fn process_jade_verify_address(&mut self, msg: proto::Address, cancel_seq: Option<u64>) {
+        let _cancel_guard = self.jade_mng.start_cancel_scope(cancel_seq);
         let res = self.try_jade_verify_address(msg);
-        let result = proto::GenericResponse {
-            success: res.is_ok(),
-            error_msg: res.err().map(|err| err.to_string()),
-        };
+        let result = jade_generic_response(res);
         self.ui.send(proto::from::Msg::JadeVerifyAddress(result));
     }
 
@@ -3891,12 +3892,33 @@ fn recv_message(data: &mut Data, msg_receiver: &mpsc::Receiver<Message>) -> Opti
     }
 }
 
+fn jade_generic_response(res: Result<(), anyhow::Error>) -> proto::GenericResponse {
+    match res {
+        Ok(()) => proto::GenericResponse {
+            success: true,
+            error_msg: None,
+            cancelled: None,
+        },
+        Err(err) if sideswap_jade::is_cancelled_error(&err) => proto::GenericResponse {
+            success: false,
+            error_msg: None,
+            cancelled: Some(true),
+        },
+        Err(err) => proto::GenericResponse {
+            success: false,
+            error_msg: Some(err.to_string()),
+            cancelled: None,
+        },
+    }
+}
+
 pub fn start_processing(
     env: Env,
     msg_sender: mpsc::Sender<Message>,
     msg_receiver: mpsc::Receiver<Message>,
     from_callback: FromCallback,
     params: StartParams,
+    jade_cancel: sideswap_jade::CancelToken,
 ) {
     let ui = UiData {
         from_callback,
@@ -4005,7 +4027,7 @@ pub fn start_processing(
         settings,
         push_token: None,
         policy_asset,
-        jade_mng: jade_mng::JadeMng::new(jade_status_callback),
+        jade_mng: jade_mng::JadeMng::new(jade_status_callback, jade_cancel),
         async_requests: BTreeMap::new(),
         network_settings: Default::default(),
         proxy_address: None,
@@ -4029,7 +4051,8 @@ pub fn start_processing(
         let started = std::time::Instant::now();
 
         match msg {
-            Message::Ui(msg) => data.process_ui(msg),
+            Message::Ui(msg) => data.process_ui(msg, None),
+            Message::UiWithCancelSeq(msg, seq) => data.process_ui(msg, Some(seq)),
             Message::Ws(resp) => data.process_ws(resp),
             Message::WalletEvent(account_id, event) => data.process_wallet_event(account_id, event),
             Message::WalletNotif(account_id, msg) => data.process_wallet_notif(account_id, msg),

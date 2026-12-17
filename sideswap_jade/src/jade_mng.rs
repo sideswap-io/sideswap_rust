@@ -72,9 +72,9 @@ impl Drop for JadeStatusFlag {
 }
 
 use crate::{
-    JadeId,
+    CancelGuard, CancelToken, CancelledError, JadeId,
     http_request::handle_http_request,
-    models,
+    is_cancelled_error, models,
     transports::{self, Connection, Transport},
 };
 
@@ -83,6 +83,19 @@ struct ReqMsg<T> {
     id: String,
     method: String,
     params: T,
+}
+
+#[derive(Serialize)]
+struct CancelMsg {
+    id: String,
+    method: &'static str,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum AbortCancel {
+    None,
+    AfterWrite,
+    Always,
 }
 
 #[derive(Deserialize, Debug)]
@@ -125,12 +138,14 @@ pub struct ManagedJade {
     transport: Arc<dyn Transport>,
     active_statuses: ActiveStatuses,
     status_callback: JadeStatusCallback,
+    cancel_token: CancelToken,
 }
 
 pub struct JadeMng {
     transports: Vec<Arc<dyn Transport>>,
     active_statuses: ActiveStatuses,
     status_callback: JadeStatusCallback,
+    cancel_token: CancelToken,
 }
 
 impl ManagedJade {
@@ -143,13 +158,52 @@ impl ManagedJade {
         )
     }
 
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel_token.is_cancelled()
+    }
+
+    fn send_cancel_locked(data: &mut ManagedJadeData) {
+        let Some(jade) = data.connection.as_mut() else {
+            return;
+        };
+        data.last_request_id += 1;
+        let request_id = data.last_request_id;
+        let req = CancelMsg {
+            id: request_id.to_string(),
+            method: "cancel",
+        };
+        let mut buf = Vec::<u8>::new();
+        ciborium::ser::into_writer(&req, &mut buf).unwrap();
+        debug!(
+            "send: {:?}",
+            &ciborium::de::from_reader::<ciborium::value::Value, _>(buf.as_slice()).unwrap()
+        );
+        if let Err(err) = jade.write(&buf) {
+            log::debug!("jade cancel write failed: {err}");
+            data.connection = None;
+        }
+    }
+
+    fn send_cancel(&self) {
+        let mut data = self.data.lock().expect("must not fail");
+        Self::send_cancel_locked(&mut data);
+    }
+
     fn try_make_request<Request: serde::Serialize, Response: serde::de::DeserializeOwned>(
         &self,
         name: &str,
         timeout: Duration,
         req: Request,
+        abort_cancel: AbortCancel,
     ) -> Result<Response, anyhow::Error> {
         let mut data = self.data.lock().expect("must not fail");
+
+        if self.cancel_token.is_cancelled() {
+            if abort_cancel == AbortCancel::Always {
+                Self::send_cancel_locked(&mut data);
+            }
+            return Err(CancelledError.into());
+        }
 
         data.last_request_id += 1;
         let request_id = data.last_request_id;
@@ -168,12 +222,25 @@ impl ManagedJade {
                 transports::TransportType::Ble => Some(self.start_status(JadeStatus::Connecting)),
                 transports::TransportType::Tcp => None,
             };
-            let jade = self.transport.open(&self.jade_id)?;
+            let jade = self.transport.open(&self.jade_id, &self.cancel_token)?;
             data.connection = Some(jade);
         }
-        let jade = data.connection.as_mut().expect("connection is open now");
+
+        if self.cancel_token.is_cancelled() {
+            if abort_cancel == AbortCancel::Always {
+                Self::send_cancel_locked(&mut data);
+            }
+            return Err(CancelledError.into());
+        }
 
         loop {
+            if self.cancel_token.is_cancelled() {
+                if abort_cancel == AbortCancel::Always {
+                    Self::send_cancel_locked(&mut data);
+                }
+                return Err(CancelledError.into());
+            }
+            let jade = data.connection.as_mut().expect("connection is open now");
             let resp = jade.read()?;
             if resp.is_empty() {
                 break;
@@ -181,6 +248,7 @@ impl ManagedJade {
         }
 
         {
+            let jade = data.connection.as_mut().expect("connection is open now");
             let req = ReqMsg {
                 id: request_id.to_string(),
                 method: name.to_owned(),
@@ -199,9 +267,17 @@ impl ManagedJade {
         let reader = crate::reader::BufReader::default();
         let mut delay = 0;
         loop {
-            let data = jade.read()?;
+            if self.cancel_token.is_cancelled() {
+                if matches!(abort_cancel, AbortCancel::AfterWrite | AbortCancel::Always) {
+                    Self::send_cancel_locked(&mut data);
+                }
+                return Err(CancelledError.into());
+            }
 
-            if data.is_empty() {
+            let jade = data.connection.as_mut().expect("connection is open now");
+            let chunk = jade.read()?;
+
+            if chunk.is_empty() {
                 if std::time::Instant::now().duration_since(now) > timeout {
                     bail!("timeout");
                 }
@@ -211,7 +287,7 @@ impl ManagedJade {
             }
             delay = 0;
 
-            reader.append_data(&data);
+            reader.append_data(&chunk);
             reader.reset_pos();
 
             match ciborium::de::from_reader::<ciborium::value::Value, _>(reader.clone()) {
@@ -250,15 +326,51 @@ impl ManagedJade {
         }
     }
 
+    fn make_request_with_cancel<
+        Request: serde::Serialize,
+        Response: serde::de::DeserializeOwned,
+    >(
+        &self,
+        name: &str,
+        timeout: Duration,
+        req: Request,
+        abort_cancel: AbortCancel,
+    ) -> Result<Response, anyhow::Error> {
+        let res = self.try_make_request(name, timeout, req, abort_cancel);
+        if let Err(err) = &res {
+            if is_cancelled_error(err) {
+                log::info!("jade request cancelled: {}", name);
+            } else {
+                log::error!("jade request error: {}", err);
+            }
+        }
+        res
+    }
+
     fn make_request<Request: serde::Serialize, Response: serde::de::DeserializeOwned>(
         &self,
         name: &str,
         timeout: Duration,
         req: Request,
     ) -> Result<Response, anyhow::Error> {
-        let res = self.try_make_request(name, timeout, req);
-        if let Err(err) = &res {
-            log::error!("jade request error: {}", err);
+        self.make_request_with_cancel(name, timeout, req, AbortCancel::None)
+    }
+
+    fn handle_auth_http_request(
+        &self,
+        resp: &models::RespAuthUser,
+    ) -> Result<ciborium::value::Value, anyhow::Error> {
+        if self.cancel_token.is_cancelled() {
+            self.send_cancel();
+            return Err(CancelledError.into());
+        }
+        let res = handle_http_request(&self.agent, resp);
+        if self.cancel_token.is_cancelled() {
+            self.send_cancel();
+            return Err(CancelledError.into());
+        }
+        if res.is_err() {
+            self.send_cancel();
         }
         res
     }
@@ -276,34 +388,41 @@ impl ManagedJade {
     pub fn auth_user(&self, network: models::JadeNetwork) -> Result<bool, anyhow::Error> {
         // It might take some time to enter passphrase on Jade.
         // Use a long timeout for this reason.
-        let resp = self.make_request::<models::ReqAuthUser, models::RespAuthUser>(
+        let resp = self.make_request_with_cancel::<models::ReqAuthUser, models::RespAuthUser>(
             "auth_user",
             std::time::Duration::from_secs(300),
             models::ReqAuthUser { network },
+            AbortCancel::AfterWrite,
         )?;
-        let http_resp = handle_http_request(&self.agent, &resp)?;
+        let http_resp = self.handle_auth_http_request(&resp)?;
 
         if resp.http_request.on_reply == "pin" {
             // New Jade
-            let resp = self.make_request::<ciborium::value::Value, models::RespAuthComplete>(
-                &resp.http_request.on_reply,
-                std::time::Duration::from_secs(300),
-                http_resp,
-            )?;
+            let resp = self
+                .make_request_with_cancel::<ciborium::value::Value, models::RespAuthComplete>(
+                    &resp.http_request.on_reply,
+                    std::time::Duration::from_secs(300),
+                    http_resp,
+                    AbortCancel::Always,
+                )?;
             Ok(resp)
         } else {
             // Old Jade
-            let resp = self.make_request::<ciborium::value::Value, models::RespAuthUser>(
-                &resp.http_request.on_reply,
-                std::time::Duration::from_secs(300),
-                http_resp,
-            )?;
-            let http_resp = handle_http_request(&self.agent, &resp)?;
-            let resp = self.make_request::<ciborium::value::Value, models::RespAuthComplete>(
-                &resp.http_request.on_reply,
-                std::time::Duration::from_secs(300),
-                http_resp,
-            )?;
+            let resp = self
+                .make_request_with_cancel::<ciborium::value::Value, models::RespAuthUser>(
+                    &resp.http_request.on_reply,
+                    std::time::Duration::from_secs(300),
+                    http_resp,
+                    AbortCancel::Always,
+                )?;
+            let http_resp = self.handle_auth_http_request(&resp)?;
+            let resp = self
+                .make_request_with_cancel::<ciborium::value::Value, models::RespAuthComplete>(
+                    &resp.http_request.on_reply,
+                    std::time::Duration::from_secs(300),
+                    http_resp,
+                    AbortCancel::Always,
+                )?;
             Ok(resp)
         }
     }
@@ -466,7 +585,7 @@ impl ManagedJade {
 // }
 
 impl JadeMng {
-    pub fn new(status_callback: JadeStatusCallback) -> Self {
+    pub fn new(status_callback: JadeStatusCallback, cancel_token: CancelToken) -> Self {
         let transports: Vec<Arc<dyn Transport>> = vec![
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
             Arc::new(transports::serial::SerialTransport::new()),
@@ -479,7 +598,13 @@ impl JadeMng {
             transports,
             active_statuses: Default::default(),
             status_callback,
+            cancel_token,
         }
+    }
+
+    #[must_use]
+    pub fn start_cancel_scope(&self, seq: Option<u64>) -> CancelGuard {
+        self.cancel_token.start(seq)
     }
 
     pub fn ports(&mut self) -> Result<Vec<ManagedPort>, anyhow::Error> {
@@ -544,6 +669,7 @@ impl JadeMng {
             transport: Arc::clone(transport),
             active_statuses: Arc::clone(&self.active_statuses),
             status_callback: Arc::clone(&self.status_callback),
+            cancel_token: self.cancel_token.clone(),
         })
     }
 }

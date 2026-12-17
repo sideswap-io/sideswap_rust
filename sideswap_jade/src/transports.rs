@@ -1,4 +1,4 @@
-use crate::JadeId;
+use crate::{CancelToken, JadeId};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Port {
@@ -18,7 +18,11 @@ pub trait Transport: Send + Sync {
     fn transport_type(&self) -> TransportType;
     fn ports(&self) -> Result<Vec<Port>, anyhow::Error>;
     fn belongs(&self, jade_id: &JadeId) -> bool;
-    fn open(&self, jade_id: &JadeId) -> Result<Box<dyn Connection>, anyhow::Error>;
+    fn open(
+        &self,
+        jade_id: &JadeId,
+        cancel: &CancelToken,
+    ) -> Result<Box<dyn Connection>, anyhow::Error>;
 }
 
 pub trait Connection: Send + std::fmt::Debug {

@@ -2538,6 +2538,7 @@ pub fn order_edit(worker: &mut super::Data, msg: proto::to::OrderEdit) {
     let result = proto::GenericResponse {
         success: res.is_ok(),
         error_msg: res.err().map(|err| err.to_string()),
+        cancelled: None,
     };
     worker.ui.send(proto::from::Msg::OrderEdit(result));
 }
@@ -2563,6 +2564,7 @@ pub fn order_cancel(worker: &mut super::Data, msg: proto::to::OrderCancel) {
     let result = proto::GenericResponse {
         success: res.is_ok(),
         error_msg: res.err().map(|err| err.to_string()),
+        cancelled: None,
     };
     worker.ui.send(proto::from::Msg::OrderCancel(result));
 }

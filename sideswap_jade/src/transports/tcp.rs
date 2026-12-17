@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-use crate::JadeId;
+use crate::{CancelToken, CancelledError, JadeId};
 
 use super::{Connection, Port, Transport, TransportType};
 
@@ -37,7 +37,14 @@ impl Transport for TcpTransport {
         jade_id.starts_with(TCP_PREFIX)
     }
 
-    fn open(&self, jade_id: &JadeId) -> Result<Box<dyn Connection>, anyhow::Error> {
+    fn open(
+        &self,
+        jade_id: &JadeId,
+        cancel: &CancelToken,
+    ) -> Result<Box<dyn Connection>, anyhow::Error> {
+        if cancel.is_cancelled() {
+            return Err(CancelledError.into());
+        }
         debug!("open Jade port {}", jade_id);
 
         let address = jade_id.strip_prefix(TCP_PREFIX).expect("invalid jade_id");

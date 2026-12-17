@@ -186,7 +186,14 @@ fn start_wallet(
 
     let msg_sender_copy = msg_sender.clone();
     std::thread::spawn(move || {
-        worker::start_processing(env, msg_sender_copy, msg_receiver, from_callback, params);
+        worker::start_processing(
+            env,
+            msg_sender_copy,
+            msg_receiver,
+            from_callback,
+            params,
+            sideswap_jade::CancelToken::new(),
+        );
     });
 
     let mut data = Data {

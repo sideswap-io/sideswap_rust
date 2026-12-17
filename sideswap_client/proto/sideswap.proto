@@ -118,6 +118,7 @@ message AssetId {
 message GenericResponse {
   required bool success = 1;
   optional string error_msg = 2;
+  optional bool cancelled = 3;
 }
 
 message FeeRate {
@@ -437,6 +438,7 @@ message To {
     Empty jade_rescan = 71;
     Empty jade_unlock = 72;
     Address jade_verify_address = 73;
+    Empty jade_cancel = 74;
 
     GaidStatus gaid_status = 81;
 
