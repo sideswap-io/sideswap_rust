@@ -74,6 +74,7 @@ message Asset {
   optional bool always_show = 12;
   optional bool payjoin = 15;
   optional AmpAssetRestrictions amp_asset_restrictions = 14;
+  optional bool precision_unknown = 16;
 }
 
 message Tx {

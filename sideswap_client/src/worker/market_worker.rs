@@ -1301,7 +1301,7 @@ pub fn try_sign_pset_jade(
         num_inputs,
         trusted_commitments,
         change,
-        asset_info: get_jade_asset_info(&worker.assets, asset_ids),
+        asset_info: get_jade_asset_info(worker.assets.as_map(), asset_ids),
         additional_info,
     };
 
@@ -2047,7 +2047,7 @@ fn try_offline_order_submit(
         .cloned();
 
     let asset_info = get_jade_asset_info(
-        &worker.assets,
+        worker.assets.as_map(),
         BTreeSet::from([base_asset.asset_id, quote_asset.asset_id]),
     );
 
@@ -3201,7 +3201,7 @@ fn derive_priv_key(xprivs: &Xprivs, utxo: &models::Utxo) -> SecretKey {
     }
 }
 
-fn sync_market_list(worker: &mut super::Data) {
+pub(super) fn sync_market_list(worker: &mut super::Data) {
     if worker.market.server_markets.is_empty() {
         return;
     }

@@ -575,7 +575,7 @@ pub fn try_sign_pset_jade(
         num_inputs,
         trusted_commitments,
         change,
-        asset_info: get_jade_asset_info(&worker.assets, asset_ids),
+        asset_info: get_jade_asset_info(worker.assets.as_map(), asset_ids),
         additional_info: None,
     };
 

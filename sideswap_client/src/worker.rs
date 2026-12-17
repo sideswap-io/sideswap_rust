@@ -52,7 +52,7 @@ use sideswap_types::env::Env;
 use sideswap_types::fee_rate::FeeRateSats;
 use sideswap_types::network::Network;
 use sideswap_types::proxy_address::ProxyAddress;
-use sideswap_types::{abort, b64, verify};
+use sideswap_types::{abort, verify};
 use tokio::sync::mpsc::UnboundedSender;
 
 use sideswap_api::{self as api, MarketType, OrderId, fcm_models};
@@ -137,8 +137,6 @@ const SERVER_REQUEST_POLL_PERIOD: std::time::Duration = std::time::Duration::fro
 
 pub const TX_CONF_COUNT_LIQUID: u32 = 2;
 
-const DEFAULT_ICON: &[u8] = include_bytes!("../images/icon_blank.png");
-
 struct ActivePeg {
     order_id: api::OrderId,
 }
@@ -189,6 +187,7 @@ enum TimerEvent {
     SendAck,
     CleanQuotes,
     RetryStartQuote,
+    RetryAssetsRegistryRefresh,
 }
 
 #[derive(Clone)]
@@ -271,7 +270,8 @@ pub struct Data {
     env: Env,
     ui: UiData,
     market: market_worker::Data,
-    assets: BTreeMap<AssetId, api::Asset>,
+    assets: assets_registry::AssetStore,
+    assets_registry_refresh: assets_registry::RefreshState,
     amp_assets: BTreeSet<AssetId>,
     msg_sender: mpsc::Sender<Message>,
     ws_sender: UnboundedSender<ws::WrappedRequest>,
@@ -302,6 +302,10 @@ pub enum Message {
     WalletNotif(Account, WalletNotif),
     BackgroundMessage(String, mpsc::Sender<()>),
     WalletConnect(ws_client::Event),
+    AssetsRegistryRefreshed {
+        generation: u64,
+        result: Result<(), String>,
+    },
     Quit,
 }
 
@@ -348,13 +352,27 @@ impl Data {
         self.settings.master_pub_key.unwrap()
     }
 
+    pub fn known_asset_precision(&self, asset_id: &AssetId) -> Option<AssetPrecision> {
+        self.assets.known_precision(asset_id)
+    }
+
     /// Elements of `asset_ids` must be unique
     fn load_gdk_assets<'a>(
         &mut self,
         asset_ids: impl Iterator<Item = &'a AssetId>,
-    ) -> Result<Vec<api::Asset>, anyhow::Error> {
+    ) -> Vec<api::Asset> {
         let asset_ids = asset_ids.copied().collect::<Vec<_>>();
-        assets_registry::get_assets(self.env, self.master_xpub(), asset_ids, self.proxy())
+        if asset_ids.is_empty() {
+            return Vec::new();
+        }
+        let xpub = self.master_xpub();
+        match assets_registry::get_assets(self.env, xpub, asset_ids, &self.proxy_address) {
+            Ok(assets) => assets,
+            Err(err) => {
+                warn!("loading assets from local registry failed: {err}");
+                Vec::new()
+            }
+        }
     }
 
     fn merge_txs(txs: BTreeMap<Account, TransactionList>) -> TransactionList {
@@ -2378,8 +2396,7 @@ impl Data {
             self.recreate_wallets();
         }
 
-        let master_xpub = self.master_xpub();
-        assets_registry::refresh(self.env, master_xpub, self.proxy().clone());
+        self.start_assets_registry_refresh(false);
     }
 
     fn process_proxy_settings(&mut self, req: proto::to::ProxySettings) {
@@ -2431,7 +2448,7 @@ impl Data {
                     self.proxy_address = proxy_new.clone();
                     self.recreate_wallets();
                     self.restart_websocket();
-                    assets_registry::refresh(self.env, self.master_xpub(), proxy_new);
+                    self.start_assets_registry_refresh(true);
                 }
             }
             Err(err) => {
@@ -3288,46 +3305,16 @@ impl Data {
         add_unregistered: bool,
     ) {
         // Do not replace existing asset information (like market_type)
-        let new_asset_ids = asset_ids
-            .copied()
-            .filter(|asset_id| !self.assets.contains_key(asset_id))
-            .collect::<BTreeSet<_>>();
+        let new_asset_ids = self.assets.missing_asset_ids(asset_ids);
         if !new_asset_ids.is_empty() {
-            let expected_asset_count = new_asset_ids.len();
-            let new_assets = self
-                .load_gdk_assets(new_asset_ids.iter())
-                .ok()
-                .unwrap_or_default();
-            let gdk_asset_count = new_assets.len();
+            let new_assets = self.load_gdk_assets(new_asset_ids.iter());
+            self.register_assets(new_assets);
 
-            for asset in new_assets {
-                self.register_asset(asset);
-            }
-
-            if expected_asset_count != gdk_asset_count && add_unregistered {
+            if add_unregistered {
                 for asset_id in new_asset_ids {
                     if !self.assets.contains_key(&asset_id) {
-                        let asset_id_str = asset_id.to_string();
-                        self.register_asset(api::Asset {
-                            asset_id,
-                            name: asset_id_str[0..12].to_owned(),
-                            ticker: api::Ticker(asset_id_str[0..6].to_owned()),
-                            icon: None,
-                            precision: AssetPrecision::BITCOIN_PRECISION,
-                            icon_url: None,
-                            instant_swaps: None,
-                            domain: None,
-                            domain_agent: None,
-                            domain_agent_link: None,
-                            always_show: None,
-                            issuance_prevout: None,
-                            issuer_pubkey: None,
-                            contract: None,
-                            market_type: None,
-                            server_fee: None,
-                            amp_asset_restrictions: None,
-                            payjoin: None,
-                        });
+                        let asset_copy = self.assets.register_unknown(asset_id);
+                        self.ui.send(proto::from::Msg::NewAsset(asset_copy));
                     }
                 }
             }
@@ -3345,44 +3332,19 @@ impl Data {
     }
 
     pub fn register_asset(&mut self, asset: api::Asset) {
-        let asset_id = asset.asset_id;
-        let unregistered = asset.asset_id != self.policy_asset && asset.domain.is_none();
-        let amp_asset_restrictions =
-            asset
-                .amp_asset_restrictions
-                .clone()
-                .map(|info| proto::AmpAssetRestrictions {
-                    allowed_countries: info.allowed_countries.unwrap_or_default(),
-                });
-        let asset_copy = proto::Asset {
-            asset_id: asset.asset_id.to_string(),
-            name: asset.name.clone(),
-            ticker: asset.ticker.0.clone(),
-            icon: asset
-                .icon
-                .clone()
-                .unwrap_or_else(|| b64::encode(DEFAULT_ICON)),
-            precision: u32::from(asset.precision.value()),
-            swap_market: asset.market_type == Some(MarketType::Stablecoin),
-            amp_market: asset.market_type == Some(MarketType::Amp),
-            domain: asset.domain.clone(),
-            domain_agent: asset.domain_agent.clone(),
-            domain_agent_link: asset.domain_agent_link.clone(),
-            unregistered,
-            instant_swaps: asset.instant_swaps.unwrap_or(false),
-            always_show: asset.always_show,
-            amp_asset_restrictions,
-            payjoin: asset.payjoin,
-        };
-
-        self.assets.insert(asset_id, asset);
-
+        let asset_copy = self.assets.register(asset);
         self.ui.send(proto::from::Msg::NewAsset(asset_copy));
+    }
+
+    pub fn register_assets(&mut self, assets: impl IntoIterator<Item = api::Asset>) {
+        for asset in assets {
+            self.register_asset(asset);
+        }
     }
 
     pub fn register_assets_with_gdk_icons(&mut self, mut assets: api::Assets) {
         let asset_ids = assets.iter().map(|asset| &asset.asset_id);
-        let gdk_assets = self.load_gdk_assets(asset_ids).ok().unwrap_or_default();
+        let gdk_assets = self.load_gdk_assets(asset_ids);
         let gdk_icons = gdk_assets
             .into_iter()
             .map(|asset| (asset.asset_id, asset.icon))
@@ -3392,8 +3354,69 @@ impl Data {
             asset.icon = gdk_icons.get(&asset.asset_id).cloned().flatten();
         }
 
-        for asset in assets {
-            self.register_asset(asset);
+        self.register_assets(assets);
+    }
+
+    fn start_assets_registry_refresh(&mut self, force: bool) {
+        if self.env.nd().asset_registry_url.is_empty() {
+            return;
+        }
+        if let Some(generation) = self.assets_registry_refresh.start(force) {
+            remove_timers(self, TimerEvent::RetryAssetsRegistryRefresh);
+            self.spawn_assets_registry_refresh(generation);
+        }
+    }
+
+    fn retry_assets_registry_refresh(&mut self) {
+        if self.env.nd().asset_registry_url.is_empty() {
+            return;
+        }
+        if let Some(generation) = self.assets_registry_refresh.start_retry() {
+            self.spawn_assets_registry_refresh(generation);
+        }
+    }
+
+    fn spawn_assets_registry_refresh(&mut self, generation: u64) {
+        let master_xpub = self.master_xpub();
+        let proxy = self.proxy().clone();
+        let msg_sender = self.msg_sender.clone();
+        assets_registry::refresh(self.env, master_xpub, proxy, move |result| {
+            let res = msg_sender.send(Message::AssetsRegistryRefreshed {
+                generation,
+                result: result.map_err(|err| err.to_string()),
+            });
+            if let Err(err) = res {
+                log::debug!("sending assets registry refresh result failed: {err}");
+            }
+        });
+    }
+
+    fn process_assets_registry_refreshed(&mut self, generation: u64, result: Result<(), String>) {
+        match self
+            .assets_registry_refresh
+            .on_finished(generation, result.is_ok())
+        {
+            assets_registry::RefreshAction::Ignore => {
+                if let Err(err) = result {
+                    debug!("ignoring stale assets registry refresh error: {err}");
+                }
+            }
+            assets_registry::RefreshAction::Succeeded => {
+                remove_timers(self, TimerEvent::RetryAssetsRegistryRefresh);
+                let unknown_ids = self.assets.unknown_asset_ids();
+                if !unknown_ids.is_empty() {
+                    let found_assets = self.load_gdk_assets(unknown_ids.iter());
+                    if !found_assets.is_empty() {
+                        self.register_assets(found_assets);
+                    }
+                }
+                market_worker::sync_market_list(self);
+            }
+            assets_registry::RefreshAction::RetryAfter(delay) => {
+                let err = result.unwrap_err();
+                warn!("assets registry refresh failed: {err}, retrying in {delay:?}");
+                replace_timers(self, delay, TimerEvent::RetryAssetsRegistryRefresh);
+            }
         }
     }
 
@@ -3854,6 +3877,10 @@ fn process_timer_event(data: &mut Data, event: TimerEvent) {
         TimerEvent::RetryStartQuote => {
             market_worker::retry_start_quote(data);
         }
+
+        TimerEvent::RetryAssetsRegistryRefresh => {
+            data.retry_assets_registry_refresh();
+        }
     }
 }
 
@@ -4016,7 +4043,8 @@ pub fn start_processing(
         env,
         ui,
         market,
-        assets: BTreeMap::new(),
+        assets: assets_registry::AssetStore::new(policy_asset),
+        assets_registry_refresh: assets_registry::RefreshState::new(),
         amp_assets: BTreeSet::new(),
         msg_sender,
         ws_sender,
@@ -4058,6 +4086,9 @@ pub fn start_processing(
             Message::WalletNotif(account_id, msg) => data.process_wallet_notif(account_id, msg),
             Message::BackgroundMessage(msg, sender) => data.process_background_message(msg, sender),
             Message::WalletConnect(event) => wallet_connect::handle_ws_event(&mut data, event),
+            Message::AssetsRegistryRefreshed { generation, result } => {
+                data.process_assets_registry_refreshed(generation, result);
+            }
             Message::Quit => {
                 warn!("quit message received, exit");
                 break;
